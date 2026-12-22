@@ -1,4 +1,4 @@
-/target/
-/data/
-/results/
-/.idea/
+/target
+/data
+/results
+.idea/
