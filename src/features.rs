@@ -10,8 +10,9 @@ use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::*;
+use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use vortex_datafusion::VortexFormatFactory;
@@ -171,11 +172,13 @@ pub async fn prepare_feature_cache(
         bail!("death_smooth must be positive");
     }
 
-    let shard_count = fs::read_dir(data_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("vortex"))
-        .count();
-    if shard_count == 0 {
+    let mut shard_paths: Vec<PathBuf> = fs::read_dir(data_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("vortex"))
+        .collect();
+    shard_paths.sort();
+
+    if shard_paths.is_empty() {
         bail!("No .vortex files found in {}", data_dir.display());
     }
 
@@ -188,85 +191,90 @@ pub async fn prepare_feature_cache(
     let start = Instant::now();
     let ds = format!("{:.6}", death_smooth as f64);
     println!(
-        "[0.0s] prepping {shard_count} vortex file(s) from {} (death_smooth={death_smooth})...",
+        "[0.0s] prepping {} vortex shard(s) from {} (death_smooth={death_smooth})...",
+        shard_paths.len(),
         data_dir.display()
     );
 
     let spill_dir = cache_dir.join("_df_spill");
-    let base_path = cache_dir.join("_base_features.vortex");
+    let base_shards_dir = cache_dir.join("_base_shards");
+    fs::create_dir_all(&base_shards_dir)?;
+
     let hero_stats_path = output_dir.join("hero_zstats.parquet");
     let global_stats_path = output_dir.join("global_zstats.parquet");
 
-    // Scope SessionContext so all file handles close before removing temp files on Windows
-    {
-        let ctx = vortex_context_with_spill(&spill_dir, 16 * 1024 * 1024 * 1024)?;
-        register_vortex(&ctx, "raw_ticks", data_dir).await?;
+    // 1. Compute flow rates, ratios, deterministic splits, and per-match tick sampling shard-by-shard
+    let w = "PARTITION BY match_id, team, player_slot ORDER BY stat_time_stamp_s";
+    let keep_expr = if ticks_per_train_match > 0 {
+        format!("r.tick_rn <= {ticks_per_train_match}")
+    } else {
+        "TRUE".to_string()
+    };
 
-        // 1. Dedup, compute per-player flow rates, per-death survivability, self ratios, and deterministic 80/5/5/10 splits
-        let w = "PARTITION BY match_id, team, player_slot ORDER BY stat_time_stamp_s";
-        let base_sql = format!(
-            r#"
-            WITH dedup AS (
-                SELECT
-                    match_id,
-                    team,
-                    player_slot,
-                    stat_time_stamp_s,
-                    ANY_VALUE(hero_id) AS hero_id,
-                    ANY_VALUE(winning_team) AS winning_team,
-                    CAST(MAX(COALESCE(boss_damage, 0)) AS DOUBLE) AS boss_dmg,
-                    CAST(MAX(COALESCE(neutral_damage, 0)) AS DOUBLE) AS neutral_dmg,
-                    CAST(MAX(COALESCE(creep_damage, 0)) AS DOUBLE) AS creep_dmg,
-                    CAST(MAX(COALESCE(player_damage, 0)) AS DOUBLE) AS player_dmg,
-                    CAST(MAX(COALESCE(player_damage_taken, 0)) AS DOUBLE) AS dmg_taken,
-                    CAST(MAX(COALESCE(player_deaths, 0)) AS DOUBLE) AS deaths,
-                    CAST(MAX(COALESCE(damage_mitigated, 0)) AS DOUBLE) AS mitigated,
-                    CAST(MAX(COALESCE(self_healing, 0)) AS DOUBLE) AS self_heal,
-                    CAST(MAX(COALESCE(teammate_healing, 0)) AS DOUBLE) AS mate_heal,
-                    CAST(MAX(COALESCE(teammate_barriering, 0)) AS DOUBLE) AS mate_barrier,
-                    CAST(MAX(COALESCE(player_barriering, 0)) AS DOUBLE) AS self_barrier,
-                    CAST(MAX(COALESCE(player_denies, 0)) AS DOUBLE) AS denies
-                FROM raw_ticks
-                WHERE match_id IS NOT NULL
-                  AND hero_id IS NOT NULL
-                  AND team IN ('Team0', 'Team1')
-                  AND winning_team IN ('Team0', 'Team1')
-                  AND stat_time_stamp_s IS NOT NULL
-                GROUP BY match_id, team, player_slot, stat_time_stamp_s
-            ),
-            with_flow AS (
-                SELECT
-                    match_id,
-                    team,
-                    player_slot,
-                    hero_id,
-                    winning_team,
-                    stat_time_stamp_s,
-                    GREATEST(
-                        60.0,
-                        CAST(stat_time_stamp_s - COALESCE(LAG(stat_time_stamp_s) OVER ({w}), 0) AS DOUBLE)
-                    ) / 60.0 AS dt_min,
-                    boss_dmg, neutral_dmg, creep_dmg, player_dmg, dmg_taken, deaths,
-                    mitigated, self_heal, mate_heal, mate_barrier, self_barrier, denies,
-                    GREATEST(0.0, boss_dmg - COALESCE(LAG(boss_dmg) OVER ({w}), 0.0)) AS d_boss_dmg,
-                    GREATEST(0.0, neutral_dmg - COALESCE(LAG(neutral_dmg) OVER ({w}), 0.0)) AS d_neutral_dmg,
-                    GREATEST(0.0, creep_dmg - COALESCE(LAG(creep_dmg) OVER ({w}), 0.0)) AS d_creep_dmg,
-                    GREATEST(0.0, player_dmg - COALESCE(LAG(player_dmg) OVER ({w}), 0.0)) AS d_player_dmg,
-                    GREATEST(0.0, dmg_taken - COALESCE(LAG(dmg_taken) OVER ({w}), 0.0)) AS d_dmg_taken,
-                    GREATEST(0.0, deaths - COALESCE(LAG(deaths) OVER ({w}), 0.0)) AS d_deaths,
-                    GREATEST(0.0, mitigated - COALESCE(LAG(mitigated) OVER ({w}), 0.0)) AS d_mitigated,
-                    GREATEST(0.0, self_heal - COALESCE(LAG(self_heal) OVER ({w}), 0.0)) AS d_self_heal,
-                    GREATEST(0.0, self_barrier - COALESCE(LAG(self_barrier) OVER ({w}), 0.0)) AS d_self_barrier
-                FROM dedup
-            ),
-            non_final AS (
-                SELECT
-                    *,
-                    COUNT(*) OVER (PARTITION BY match_id, stat_time_stamp_s, team) AS team_n,
-                    COUNT(*) OVER (PARTITION BY match_id, stat_time_stamp_s) AS lobby_n
-                FROM with_flow
-                WHERE stat_time_stamp_s > 0
-            )
+    let base_sql = format!(
+        r#"
+        WITH dedup AS (
+            SELECT
+                match_id,
+                team,
+                player_slot,
+                stat_time_stamp_s,
+                ANY_VALUE(hero_id) AS hero_id,
+                ANY_VALUE(winning_team) AS winning_team,
+                CAST(MAX(COALESCE(boss_damage, 0)) AS DOUBLE) AS boss_dmg,
+                CAST(MAX(COALESCE(neutral_damage, 0)) AS DOUBLE) AS neutral_dmg,
+                CAST(MAX(COALESCE(creep_damage, 0)) AS DOUBLE) AS creep_dmg,
+                CAST(MAX(COALESCE(player_damage, 0)) AS DOUBLE) AS player_dmg,
+                CAST(MAX(COALESCE(player_damage_taken, 0)) AS DOUBLE) AS dmg_taken,
+                CAST(MAX(COALESCE(player_deaths, 0)) AS DOUBLE) AS deaths,
+                CAST(MAX(COALESCE(damage_mitigated, 0)) AS DOUBLE) AS mitigated,
+                CAST(MAX(COALESCE(self_healing, 0)) AS DOUBLE) AS self_heal,
+                CAST(MAX(COALESCE(teammate_healing, 0)) AS DOUBLE) AS mate_heal,
+                CAST(MAX(COALESCE(teammate_barriering, 0)) AS DOUBLE) AS mate_barrier,
+                CAST(MAX(COALESCE(player_barriering, 0)) AS DOUBLE) AS self_barrier,
+                CAST(MAX(COALESCE(player_denies, 0)) AS DOUBLE) AS denies
+            FROM raw_shard
+            WHERE match_id IS NOT NULL
+              AND hero_id IS NOT NULL
+              AND team IN ('Team0', 'Team1')
+              AND winning_team IN ('Team0', 'Team1')
+              AND stat_time_stamp_s IS NOT NULL
+            GROUP BY match_id, team, player_slot, stat_time_stamp_s
+        ),
+        with_flow AS (
+            SELECT
+                match_id,
+                team,
+                player_slot,
+                hero_id,
+                winning_team,
+                stat_time_stamp_s,
+                GREATEST(
+                    60.0,
+                    CAST(stat_time_stamp_s - COALESCE(LAG(stat_time_stamp_s) OVER ({w}), 0) AS DOUBLE)
+                ) / 60.0 AS dt_min,
+                boss_dmg, neutral_dmg, creep_dmg, player_dmg, dmg_taken, deaths,
+                mitigated, self_heal, mate_heal, mate_barrier, self_barrier, denies,
+                GREATEST(0.0, boss_dmg - COALESCE(LAG(boss_dmg) OVER ({w}), 0.0)) AS d_boss_dmg,
+                GREATEST(0.0, neutral_dmg - COALESCE(LAG(neutral_dmg) OVER ({w}), 0.0)) AS d_neutral_dmg,
+                GREATEST(0.0, creep_dmg - COALESCE(LAG(creep_dmg) OVER ({w}), 0.0)) AS d_creep_dmg,
+                GREATEST(0.0, player_dmg - COALESCE(LAG(player_dmg) OVER ({w}), 0.0)) AS d_player_dmg,
+                GREATEST(0.0, dmg_taken - COALESCE(LAG(dmg_taken) OVER ({w}), 0.0)) AS d_dmg_taken,
+                GREATEST(0.0, deaths - COALESCE(LAG(deaths) OVER ({w}), 0.0)) AS d_deaths,
+                GREATEST(0.0, mitigated - COALESCE(LAG(mitigated) OVER ({w}), 0.0)) AS d_mitigated,
+                GREATEST(0.0, self_heal - COALESCE(LAG(self_heal) OVER ({w}), 0.0)) AS d_self_heal,
+                GREATEST(0.0, self_barrier - COALESCE(LAG(self_barrier) OVER ({w}), 0.0)) AS d_self_barrier
+            FROM dedup
+        ),
+        non_final AS (
+            SELECT
+                *,
+                COUNT(*) OVER (PARTITION BY match_id, stat_time_stamp_s, team) AS team_n,
+                COUNT(*) OVER (PARTITION BY match_id, stat_time_stamp_s) AS lobby_n
+            FROM with_flow
+            WHERE stat_time_stamp_s > 0
+        ),
+        computed AS (
             SELECT
                 match_id,
                 hero_id,
@@ -314,18 +322,58 @@ pub async fn prepare_feature_cache(
                 CAST(mitigated / (dmg_taken + mitigated + 1.0) AS FLOAT) AS mitigation_share
             FROM non_final
             WHERE team_n = 6 AND lobby_n = 12
-            "#
-        );
+        ),
+        distinct_ticks AS (
+            SELECT DISTINCT match_id, stat_time_stamp_s
+            FROM computed
+        ),
+        ranked_ticks AS (
+            SELECT
+                match_id,
+                stat_time_stamp_s,
+                ROW_NUMBER() OVER (
+                    PARTITION BY match_id
+                    ORDER BY md5(CONCAT(CAST(match_id AS VARCHAR), ':', CAST(stat_time_stamp_s AS VARCHAR)))
+                ) AS tick_rn
+            FROM distinct_ticks
+        )
+        SELECT
+            c.*,
+            CAST(CASE WHEN {keep_expr} THEN 1 ELSE 0 END AS TINYINT) AS in_sampled_ticks
+        FROM computed c
+        INNER JOIN ranked_ticks r
+            ON c.match_id = r.match_id
+           AND c.stat_time_stamp_s = r.stat_time_stamp_s
+        "#
+    );
 
-        run_sql_to_vortex(&ctx, &base_sql, &base_path).await?;
-        println!(
-            "[{}] base features materialized",
-            format_elapsed(start.elapsed().as_secs_f64())
-        );
+    let pb = ProgressBar::new(shard_paths.len() as u64);
+    pb.set_style(
+        ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed_precise}] [{bar:30.cyan/blue}] {pos}/{len} base shards",
+        )?
+            .progress_chars("#>-"),
+    );
 
-        register_vortex(&ctx, "base_features", &base_path).await?;
+    for (idx, shard_path) in shard_paths.iter().enumerate() {
+        let shard_out = base_shards_dir.join(format!("base_{idx:04}.vortex"));
+        let ctx = vortex_context()?;
+        register_vortex(&ctx, "raw_shard", shard_path).await?;
+        run_sql_to_vortex(&ctx, &base_sql, &shard_out).await?;
+        pb.inc(1);
+    }
+    pb.finish_and_clear();
+    println!(
+        "[{}] base features materialized across {} shards",
+        format_elapsed(start.elapsed().as_secs_f64()),
+        shard_paths.len()
+    );
 
-        // 2. Fit hero_zstats and global_zstats strictly on split_id = 0 (train)
+    // 2. Streaming zstats aggregation + streaming 4-split export (no global sorts/spills)
+    {
+        let ctx = vortex_context_with_spill(&spill_dir, 16 * 1024 * 1024 * 1024)?;
+        register_vortex(&ctx, "base_features", &base_shards_dir).await?;
+
         let mean_aggs = Z_BASE_COLS
             .iter()
             .map(|c| format!("CAST(AVG({c}) AS FLOAT) AS {c}__m"))
@@ -348,6 +396,10 @@ pub async fn prepare_feature_cache(
 
         run_sql_to_parquet(&ctx, &hero_zstats_sql, &hero_stats_path).await?;
         run_sql_to_parquet(&ctx, &global_zstats_sql, &global_stats_path).await?;
+        println!(
+            "[{}] hero/global zstats computed",
+            format_elapsed(start.elapsed().as_secs_f64())
+        );
 
         ctx.register_parquet(
             "hero_zstats",
@@ -362,7 +414,6 @@ pub async fn prepare_feature_cache(
         )
             .await?;
 
-        // 3. Export 4 splits as .vortex with z-scores (hero fallback -> global when n_obs < 30, clipped to [-6, 6])
         let zscore_select_sql = Z_BASE_COLS
             .iter()
             .map(|c| {
@@ -383,55 +434,21 @@ pub async fn prepare_feature_cache(
             .join(", ");
 
         let splits = [
-            (0u8, "train.vortex", ticks_per_train_match),
-            (1u8, "early_stop.vortex", ticks_per_train_match),
-            (2u8, "calibration.vortex", 0usize),
-            (3u8, "test.vortex", 0usize),
+            (0u8, "train.vortex", ticks_per_train_match > 0),
+            (1u8, "early_stop.vortex", ticks_per_train_match > 0),
+            (2u8, "calibration.vortex", false),
+            (3u8, "test.vortex", false),
         ];
 
-        for (split_id, filename, max_ticks) in splits {
-            let source_cte = if max_ticks > 0 {
-                format!(
-                    r#"
-                    WITH distinct_ticks AS (
-                        SELECT DISTINCT match_id, stat_time_stamp_s
-                        FROM base_features
-                        WHERE split_id = {split_id}
-                    ),
-                    ranked_ticks AS (
-                        SELECT
-                            match_id,
-                            stat_time_stamp_s,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY match_id
-                                ORDER BY md5(CONCAT(CAST(match_id AS VARCHAR), ':', CAST(stat_time_stamp_s AS VARCHAR)))
-                            ) AS rn
-                        FROM distinct_ticks
-                    ),
-                    chosen_ticks AS (
-                        SELECT match_id, stat_time_stamp_s
-                        FROM ranked_ticks
-                        WHERE rn <= {max_ticks}
-                    ),
-                    src AS (
-                        SELECT b.*
-                        FROM base_features b
-                        INNER JOIN chosen_ticks ct
-                            ON b.match_id = ct.match_id
-                           AND b.stat_time_stamp_s = ct.stat_time_stamp_s
-                        WHERE b.split_id = {split_id}
-                    )
-                    "#
-                )
+        for (split_id, filename, use_sampled_ticks) in splits {
+            let tick_filter = if use_sampled_ticks {
+                "AND b.in_sampled_ticks = 1"
             } else {
-                format!(
-                    "WITH src AS (SELECT * FROM base_features WHERE split_id = {split_id})"
-                )
+                ""
             };
 
             let export_sql = format!(
                 r#"
-                {source_cte}
                 SELECT
                     b.match_id,
                     b.stat_time_stamp_s,
@@ -440,19 +457,24 @@ pub async fn prepare_feature_cache(
                     b.elapsed_min,
                     {zscore_select_sql},
                     {ratio_select_sql}
-                FROM src b
+                FROM base_features b
                 LEFT JOIN hero_zstats h
                     ON b.hero_id = h.hero_id AND b.ts_min = h.ts_min
                 LEFT JOIN global_zstats g
                     ON b.ts_min = g.ts_min
+                WHERE b.split_id = {split_id} {tick_filter}
                 "#
             );
 
             run_sql_to_vortex(&ctx, &export_sql, &cache_dir.join(filename)).await?;
+            println!(
+                "[{}] exported {filename}",
+                format_elapsed(start.elapsed().as_secs_f64())
+            );
         }
     }
 
-    let _ = fs::remove_file(&base_path);
+    let _ = fs::remove_dir_all(&base_shards_dir);
     let _ = fs::remove_dir_all(&spill_dir);
     println!(
         "[{}] feature cache ready in {}",
@@ -508,8 +530,7 @@ pub async fn print_cache_summary(cache_dir: &Path, output_dir: &Path) -> Result<
             .await?;
         let n_rows = batches[0]
             .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
+            .as_any().downcast_ref::<Int64Array>()
             .unwrap()
             .value(0);
         println!("  {filename:<20} | buckets={n_rows}");
