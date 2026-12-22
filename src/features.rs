@@ -2,10 +2,19 @@ use anyhow::{anyhow, bail, Result};
 use datafusion::arrow::array::{Float64Array, Int64Array};
 use datafusion::config::TableParquetOptions;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::datasource::file_format::FileFormatFactory;
+use datafusion::datasource::listing::{
+    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::*;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
+use vortex_datafusion::VortexFormatFactory;
 
 /// 19 base columns standardized per (hero_id, ts_min) on the train split
 pub const Z_BASE_COLS: [&str; 19] = [
@@ -75,6 +84,65 @@ fn path_to_str(path: &Path) -> Result<&str> {
         .ok_or_else(|| anyhow!("non-utf8 path: {}", path.display()))
 }
 
+/// SessionContext with Vortex registered alongside default DataFusion formats (Parquet/CSV/JSON)
+pub fn vortex_context() -> Result<SessionContext> {
+    let mut state = SessionStateBuilder::new_with_default_features().build();
+    state.register_file_format(Arc::new(VortexFormatFactory::new()), true)?;
+    Ok(SessionContext::new_with_state(state))
+}
+
+/// SessionContext with Vortex + a bounded FairSpillPool for large multi-million-row runs
+pub fn vortex_context_with_spill(spill_dir: &Path, memory_bytes: usize) -> Result<SessionContext> {
+    fs::create_dir_all(spill_dir)?;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(memory_bytes)))
+        .with_temp_file_path(spill_dir)
+        .build_arc()?;
+    let mut state = SessionStateBuilder::new_with_default_features()
+        .with_runtime_env(runtime)
+        .build();
+    state.register_file_format(Arc::new(VortexFormatFactory::new()), true)?;
+    Ok(SessionContext::new_with_state(state))
+}
+
+/// Registers a single .vortex file or a directory of .vortex files (falls back to Parquet if .parquet)
+pub async fn register_vortex(ctx: &SessionContext, table_name: &str, path: &Path) -> Result<()> {
+    let is_parquet = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("parquet"))
+        .unwrap_or(false);
+
+    let normalized = path_to_str(path)?.replace('\\', "/");
+    if is_parquet {
+        ctx.register_parquet(table_name, &normalized, ParquetReadOptions::default())
+            .await?;
+    } else {
+        let format = FileFormatFactory::default(&VortexFormatFactory::new());
+        let table_url = ListingTableUrl::parse(&normalized)?;
+        let config = ListingTableConfig::new(table_url)
+            .with_listing_options(ListingOptions::new(format))
+            .infer_schema(&ctx.state())
+            .await?;
+        let table = Arc::new(ListingTable::try_new(config)?);
+        ctx.register_table(table_name, table)?;
+    }
+    Ok(())
+}
+
+/// Writes a SQL query result to a single .vortex file via DataFusion COPY
+pub async fn run_sql_to_vortex(ctx: &SessionContext, sql: &str, out_path: &Path) -> Result<()> {
+    if out_path.exists() {
+        let _ = fs::remove_file(out_path);
+    }
+    let out_str = path_to_str(out_path)?
+        .replace('\\', "/")
+        .replace('\'', "''");
+    let copy_sql = format!("COPY ({sql}) TO '{out_str}' STORED AS VORTEX");
+    ctx.sql(&copy_sql).await?.collect().await?;
+    Ok(())
+}
+
 pub async fn run_sql_to_parquet(ctx: &SessionContext, sql: &str, out_path: &Path) -> Result<()> {
     let df = ctx.sql(sql).await?;
     let mut opts = TableParquetOptions::default();
@@ -103,13 +171,12 @@ pub async fn prepare_feature_cache(
         bail!("death_smooth must be positive");
     }
 
-    // Verify input directory has at least one .parquet file
-    let parquet_count = fs::read_dir(data_dir)?
+    let shard_count = fs::read_dir(data_dir)?
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("parquet"))
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("vortex"))
         .count();
-    if parquet_count == 0 {
-        bail!("No .parquet files found in {}", data_dir.display());
+    if shard_count == 0 {
+        bail!("No .vortex files found in {}", data_dir.display());
     }
 
     if cache_dir.exists() {
@@ -121,19 +188,19 @@ pub async fn prepare_feature_cache(
     let start = Instant::now();
     let ds = format!("{:.6}", death_smooth as f64);
     println!(
-        "[0.0s] prepping {parquet_count} parquet file(s) from {} (death_smooth={death_smooth})...",
+        "[0.0s] prepping {shard_count} vortex file(s) from {} (death_smooth={death_smooth})...",
         data_dir.display()
     );
 
-    let base_path = cache_dir.join("_base_features.parquet");
+    let spill_dir = cache_dir.join("_df_spill");
+    let base_path = cache_dir.join("_base_features.vortex");
     let hero_stats_path = output_dir.join("hero_zstats.parquet");
     let global_stats_path = output_dir.join("global_zstats.parquet");
 
-    // Scope SessionContext so all file handles close before removing _base_features.parquet on Windows
+    // Scope SessionContext so all file handles close before removing temp files on Windows
     {
-        let ctx = SessionContext::new();
-        ctx.register_parquet("raw_ticks", path_to_str(data_dir)?, ParquetReadOptions::default())
-            .await?;
+        let ctx = vortex_context_with_spill(&spill_dir, 16 * 1024 * 1024 * 1024)?;
+        register_vortex(&ctx, "raw_ticks", data_dir).await?;
 
         // 1. Dedup, compute per-player flow rates, per-death survivability, self ratios, and deterministic 80/5/5/10 splits
         let w = "PARTITION BY match_id, team, player_slot ORDER BY stat_time_stamp_s";
@@ -250,18 +317,13 @@ pub async fn prepare_feature_cache(
             "#
         );
 
-        run_sql_to_parquet(&ctx, &base_sql, &base_path).await?;
+        run_sql_to_vortex(&ctx, &base_sql, &base_path).await?;
         println!(
             "[{}] base features materialized",
             format_elapsed(start.elapsed().as_secs_f64())
         );
 
-        ctx.register_parquet(
-            "base_features",
-            path_to_str(&base_path)?,
-            ParquetReadOptions::default(),
-        )
-            .await?;
+        register_vortex(&ctx, "base_features", &base_path).await?;
 
         // 2. Fit hero_zstats and global_zstats strictly on split_id = 0 (train)
         let mean_aggs = Z_BASE_COLS
@@ -300,7 +362,7 @@ pub async fn prepare_feature_cache(
         )
             .await?;
 
-        // 3. Export 4 splits with z-scores (hero fallback -> global when n_obs < 30, clipped to [-6, 6])
+        // 3. Export 4 splits as .vortex with z-scores (hero fallback -> global when n_obs < 30, clipped to [-6, 6])
         let zscore_select_sql = Z_BASE_COLS
             .iter()
             .map(|c| {
@@ -321,10 +383,10 @@ pub async fn prepare_feature_cache(
             .join(", ");
 
         let splits = [
-            (0u8, "train.parquet", ticks_per_train_match),
-            (1u8, "early_stop.parquet", ticks_per_train_match),
-            (2u8, "calibration.parquet", 0usize),
-            (3u8, "test.parquet", 0usize),
+            (0u8, "train.vortex", ticks_per_train_match),
+            (1u8, "early_stop.vortex", ticks_per_train_match),
+            (2u8, "calibration.vortex", 0usize),
+            (3u8, "test.vortex", 0usize),
         ];
 
         for (split_id, filename, max_ticks) in splits {
@@ -386,11 +448,12 @@ pub async fn prepare_feature_cache(
                 "#
             );
 
-            run_sql_to_parquet(&ctx, &export_sql, &cache_dir.join(filename)).await?;
+            run_sql_to_vortex(&ctx, &export_sql, &cache_dir.join(filename)).await?;
         }
     }
 
     let _ = fs::remove_file(&base_path);
+    let _ = fs::remove_dir_all(&spill_dir);
     println!(
         "[{}] feature cache ready in {}",
         format_elapsed(start.elapsed().as_secs_f64()),
@@ -399,20 +462,18 @@ pub async fn prepare_feature_cache(
     Ok(())
 }
 
-/// Prints row counts, match counts, column counts, and win-rate balance for Step 1 verification
 #[allow(dead_code)]
 pub async fn print_cache_summary(cache_dir: &Path, output_dir: &Path) -> Result<()> {
     println!("\nFeature Cache Verification:");
     for filename in [
-        "train.parquet",
-        "early_stop.parquet",
-        "calibration.parquet",
-        "test.parquet",
+        "train.vortex",
+        "early_stop.vortex",
+        "calibration.vortex",
+        "test.vortex",
     ] {
         let path = cache_dir.join(filename);
-        let ctx = SessionContext::new();
-        ctx.register_parquet("s", path_to_str(&path)?, ParquetReadOptions::default())
-            .await?;
+        let ctx = vortex_context()?;
+        register_vortex(&ctx, "s", &path).await?;
         let n_cols = ctx.table("s").await?.schema().fields().len();
         let batches = ctx
             .sql(

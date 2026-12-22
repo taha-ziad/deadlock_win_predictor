@@ -1,8 +1,6 @@
+use crate::features;
 use anyhow::{anyhow, Context, Result};
 use datafusion::arrow::array::Int64Array;
-use datafusion::config::TableParquetOptions;
-use datafusion::dataframe::DataFrameWriteOptions;
-use datafusion::prelude::*;
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use serde::Deserialize;
@@ -11,7 +9,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-const MANIFEST_URL: &str = "https://data.deadlock-api.com/v1/manifest.json";
+const MANIFEST_URL: &str = "https://data.deadlock-api.com/v2/manifest.json";
 const MAX_EMPTY_STREAK: usize = 250;
 
 #[derive(Deserialize)]
@@ -33,79 +31,39 @@ struct TableEntries {
 #[derive(Deserialize)]
 struct FileEntry {
     key: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    partition: Option<u64>,
+    #[serde(default)]
+    max_match_id: Option<u64>,
+    #[serde(default)]
+    max_start_time: Option<i64>,
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
-enum NamePart {
-    Text(String),
-    Num(u64),
-}
-
-/// Matches the Python natural sort key: (timestamp, is_delta, natural_filename)
-fn natural_sort_key(key: &str) -> (String, u8, Vec<NamePart>) {
-    let ts_part = extract_timestamp(key);
-    let kind_rank = if key.contains("/delta/") { 1 } else { 0 };
-    let name = key.rsplit('/').next().unwrap_or(key);
-    (ts_part, kind_rank, split_natural_parts(name))
-}
-
-/// Finds a 16-byte `YYYYMMDDTHHMMSSZ` timestamp anywhere in `key`
-fn extract_timestamp(key: &str) -> String {
-    let b = key.as_bytes();
-    if b.len() < 16 {
-        return String::new();
+/// Converts "YYYY-MM-DD" (UTC midnight) to Unix timestamp in seconds
+fn parse_ymd_to_unix(date_str: &str) -> Result<i64> {
+    let parts: Vec<&str> = date_str.trim().split('-').collect();
+    if parts.len() != 3 {
+        return Err(anyhow!("expected YYYY-MM-DD date, got '{date_str}'"));
     }
-    for i in 0..=b.len() - 16 {
-        let w = &b[i..i + 16];
-        let is_ts = w[..8].iter().all(u8::is_ascii_digit)
-            && w[8] == b'T'
-            && w[9..15].iter().all(u8::is_ascii_digit)
-            && w[15] == b'Z';
-        if is_ts {
-            return String::from_utf8_lossy(w).into_owned();
-        }
+    let mut y: i64 = parts[0].parse()?;
+    let m: i64 = parts[1].parse()?;
+    let d: i64 = parts[2].parse()?;
+    if m <= 2 {
+        y -= 1;
     }
-    String::new()
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146097 + doe - 719468;
+    Ok(days_since_epoch * 86_400)
 }
 
-fn split_natural_parts(s: &str) -> Vec<NamePart> {
-    let mut parts = Vec::new();
-    let mut chars = s.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            let mut num = String::new();
-            while let Some(&d) = chars.peek() {
-                if d.is_ascii_digit() {
-                    num.push(d);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            parts.push(NamePart::Num(num.parse().unwrap_or(0)));
-        } else {
-            let mut txt = String::new();
-            while let Some(&t) = chars.peek() {
-                if !t.is_ascii_digit() {
-                    txt.push(t.to_ascii_lowercase());
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            parts.push(NamePart::Text(txt));
-        }
-    }
-    parts
-}
-
-async fn count_distinct_matches(parquet_path: &Path) -> Result<usize> {
-    let ctx = SessionContext::new();
-    let path_str = parquet_path
-        .to_str()
-        .ok_or_else(|| anyhow!("non-utf8 path"))?;
-    ctx.register_parquet("t", path_str, ParquetReadOptions::default())
-        .await?;
+async fn count_distinct_matches(vortex_path: &Path) -> Result<usize> {
+    let ctx = features::vortex_context()?;
+    features::register_vortex(&ctx, "t", vortex_path).await?;
     let batches = ctx
         .sql("SELECT CAST(COUNT(DISTINCT match_id) AS BIGINT) AS n FROM t")
         .await?
@@ -143,23 +101,15 @@ async fn download_with_retries(client: &Client, url: &str, dest: &Path) -> Resul
 }
 
 async fn process_shard(
-    raw_parquet: &Path,
+    raw_file: &Path,
     out_parquet: &Path,
     bin_seconds: i32,
     min_start_time: &str,
     end_buffer_s: i32,
     min_duration_s: i32,
 ) -> Result<()> {
-    let ctx = SessionContext::new();
-    let raw_str = raw_parquet
-        .to_str()
-        .ok_or_else(|| anyhow!("non-utf8 raw path"))?;
-    let out_str = out_parquet
-        .to_str()
-        .ok_or_else(|| anyhow!("non-utf8 out path"))?;
-
-    ctx.register_parquet("raw_shard", raw_str, ParquetReadOptions::default())
-        .await?;
+    let ctx = features::vortex_context()?;
+    features::register_vortex(&ctx, "raw_shard", raw_file).await?;
 
     let safe_start = min_start_time.replace('\'', "''");
     let sql = format!(
@@ -298,21 +248,7 @@ async fn process_shard(
         "#
     );
 
-    let df = ctx.sql(&sql).await?;
-    let mut opts = TableParquetOptions::default();
-    opts.global.compression = Some(
-        "zstd(6)"
-            .parse()
-            .map_err(|e| anyhow!("invalid compression: {e}"))?,
-    );
-    opts.global.max_row_group_size = 100_000;
-
-    df.write_parquet(
-        out_str,
-        DataFrameWriteOptions::new().with_single_file_output(true),
-        Some(opts),
-    )
-        .await?;
+    features::run_sql_to_vortex(&ctx, &sql, out_parquet).await?;
 
     Ok(())
 }
@@ -326,9 +262,10 @@ pub async fn run(
     out_dir: &Path,
 ) -> Result<()> {
     fs::create_dir_all(out_dir)?;
+    let min_start_unix = parse_ymd_to_unix(min_start_time)?;
 
     let client = Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(180))
         .build()?;
 
     println!("Fetching manifest from {MANIFEST_URL}...");
@@ -341,9 +278,31 @@ pub async fn run(
         .await
         .context("failed to parse Deadlock manifest.json")?;
 
-    let mut files = manifest.tables.match_player.files;
-    // Reverse sort so newest shards are processed first
-    files.sort_by(|a, b| natural_sort_key(&b.key).cmp(&natural_sort_key(&a.key)));
+    let total_listed = manifest.tables.match_player.files.len();
+    let mut files: Vec<FileEntry> = manifest
+        .tables
+        .match_player
+        .files
+        .into_iter()
+        .filter(|e| {
+            let ext_ok = e.key.ends_with(".vortex") || e.key.ends_with(".parquet");
+            let date_ok = e.max_start_time.map(|t| t >= min_start_unix).unwrap_or(true);
+            ext_ok && date_ok
+        })
+        .collect();
+
+    // Sort newest matches first using manifest timestamps / match IDs
+    files.sort_by(|a, b| {
+        b.max_start_time
+            .cmp(&a.max_start_time)
+            .then_with(|| b.max_match_id.cmp(&a.max_match_id))
+            .then_with(|| b.key.cmp(&a.key))
+    });
+
+    println!(
+        "Filtered {total_listed} manifest shards -> {} shards with matches >= {min_start_time}",
+        files.len()
+    );
 
     let pb = ProgressBar::new(files.len() as u64);
     pb.set_style(
@@ -353,7 +312,6 @@ pub async fn run(
             .progress_chars("#>-"),
     );
 
-    let raw_tmp = out_dir.join("_raw_download_tmp.parquet");
     let mut total_matches = 0usize;
     let mut empty_streak = 0usize;
 
@@ -362,13 +320,24 @@ pub async fn run(
             break;
         }
 
-        let file_stem = Path::new(&entry.key)
+        let key_path = Path::new(&entry.key);
+        let file_stem = key_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("shard");
+        let raw_ext = key_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vortex");
+        let kind_tag = entry.kind.as_deref().unwrap_or("shard");
+        let shard_id = match entry.partition {
+            Some(p) => format!("p{p}_{kind_tag}_{file_stem}"),
+            None => format!("{kind_tag}_{file_stem}"),
+        };
 
-        let out_file = out_dir.join(format!("clean_ticks_{file_stem}.parquet"));
-        let tmp_file = out_dir.join(format!("_tmp_clean_ticks_{file_stem}.parquet"));
+        let out_file = out_dir.join(format!("clean_ticks_{shard_id}.vortex"));
+        let tmp_file = out_dir.join(format!("_tmp_clean_ticks_{shard_id}.vortex"));
+        let raw_tmp = out_dir.join(format!("_raw_download_tmp.{raw_ext}"));
 
         // Reuse already-processed shard if present and valid
         if out_file.exists() && fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0) > 0 {
@@ -390,7 +359,7 @@ pub async fn run(
 
         let url = format!("{}/{}", manifest.public_url.trim_end_matches('/'), entry.key);
         if let Err(err) = download_with_retries(&client, &url, &raw_tmp).await {
-            pb.println(format!("Skipping {file_stem} (download failed): {err}"));
+            pb.println(format!("Skipping {shard_id} (download failed): {err}"));
             let _ = fs::remove_file(&raw_tmp);
             pb.inc(1);
             continue;
@@ -408,7 +377,7 @@ pub async fn run(
         let _ = fs::remove_file(&raw_tmp);
 
         if let Err(err) = process_res {
-            pb.println(format!("Skipping {file_stem} (SQL/parquet error): {err}"));
+            pb.println(format!("Skipping {shard_id} (SQL/vortex error): {err}"));
             let _ = fs::remove_file(&tmp_file);
             pb.inc(1);
             continue;
@@ -442,6 +411,9 @@ pub async fn run(
     }
 
     pb.finish_with_message(format!("done: {total_matches} matches"));
-    println!("Done. Approx {total_matches} match-file entries written to {}.", out_dir.display());
+    println!(
+        "Done. Approx {total_matches} match-file entries written to {}.",
+        out_dir.display()
+    );
     Ok(())
 }

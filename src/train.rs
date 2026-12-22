@@ -3,7 +3,6 @@ use crate::metrics;
 use crate::features::{self, format_elapsed, SELF_RATIO_COLS, Z_BASE_COLS};
 use anyhow::{anyhow, Result};
 use datafusion::arrow::array::{Array, Float64Array, Int32Array, Int64Array, Int8Array};
-use datafusion::prelude::*;
 use forust_ml::metric::Metric;
 use forust_ml::objective::ObjectiveType;
 use forust_ml::{GradientBooster, Matrix};
@@ -86,9 +85,8 @@ fn path_to_str(path: &Path) -> Result<&str> {
 
 /// Loads a cached parquet split into column-major f64 buffers for forust-ml
 async fn load_training_split(parquet_path: &Path, feat_cols: &[String]) -> Result<SplitArrays> {
-    let ctx = SessionContext::new();
-    ctx.register_parquet("s", path_to_str(parquet_path)?, ParquetReadOptions::default())
-        .await?;
+    let ctx = features::vortex_context()?;
+    features::register_vortex(&ctx, "s", parquet_path).await?;
 
     let feat_select = feat_cols
         .iter()
@@ -151,9 +149,8 @@ async fn score_parquet_in_batches(
     parquet_path: &Path,
     feat_cols: &[String],
 ) -> Result<ScoredPlayers> {
-    let ctx = SessionContext::new();
-    ctx.register_parquet("s", path_to_str(parquet_path)?, ParquetReadOptions::default())
-        .await?;
+    let ctx = features::vortex_context()?;
+    features::register_vortex(&ctx, "s", parquet_path).await?;
 
     let feat_select = feat_cols
         .iter()
@@ -294,14 +291,14 @@ pub async fn run(
 
     // 1. Build or reuse feature cache
     let required_cache = [
-        "train.parquet",
-        "early_stop.parquet",
-        "calibration.parquet",
-        "test.parquet",
+        "train.vortex",
+        "early_stop.vortex",
+        "calibration.vortex",
+        "test.vortex",
     ];
     let missing_cache = required_cache.iter().any(|f| !cache_dir.join(f).exists());
-    let missing_zstats = !output_dir.join("hero_zstats.parquet").exists()
-        || !output_dir.join("global_zstats.parquet").exists();
+    let missing_zstats = !output_dir.join("hero_zstats.vortex").exists()
+        || !output_dir.join("global_zstats.vortex").exists();
 
     if rebuild_cache || missing_cache || missing_zstats {
         features::prepare_feature_cache(
@@ -321,8 +318,8 @@ pub async fn run(
 
     // 2. Load train + early_stop splits
     let train_start = Instant::now();
-    let train_data = load_training_split(&cache_dir.join("train.parquet"), &feat_cols).await?;
-    let eval_data = load_training_split(&cache_dir.join("early_stop.parquet"), &feat_cols).await?;
+    let train_data = load_training_split(&cache_dir.join("train.vortex"), &feat_cols).await?;
+    let eval_data = load_training_split(&cache_dir.join("early_stop.vortex"), &feat_cols).await?;
 
     let train_row_count = train_data.n_rows;
     let train_match_count = train_data.n_matches;
@@ -375,7 +372,7 @@ pub async fn run(
 
     // 4. Score calibration split, roll up to matches, fit 3-weight Platt calibrator
     let cal_players =
-        score_parquet_in_batches(&model, &cache_dir.join("calibration.parquet"), &feat_cols)
+        score_parquet_in_batches(&model, &cache_dir.join("calibration.vortex"), &feat_cols)
             .await?;
     let cal_matches = rollup_to_matches(&cal_players);
     drop(cal_players);
@@ -401,8 +398,8 @@ pub async fn run(
     // 5. Save metadata.json for downstream web app / inference
     let metadata = Metadata {
         model_file: "nw_free_player_model.json".into(),
-        hero_zstats_file: "hero_zstats.parquet".into(),
-        global_zstats_file: "global_zstats.parquet".into(),
+        hero_zstats_file: "hero_zstats.vortex".into(),
+        global_zstats_file: "global_zstats.vortex".into(),
         team_calibrator_file: "team_calibrator.json".into(),
         feature_cols: feat_cols.clone(),
         z_base_cols: Z_BASE_COLS.iter().map(|s| (*s).into()).collect(),
@@ -429,7 +426,7 @@ pub async fn run(
 
     // 6. Score untouched 10% test split and write evaluation tables/CSVs
     let test_players =
-        score_parquet_in_batches(&model, &cache_dir.join("test.parquet"), &feat_cols).await?;
+        score_parquet_in_batches(&model, &cache_dir.join("test.vortex"), &feat_cols).await?;
     let test_matches = rollup_to_matches(&test_players);
     metrics::evaluate_and_report(
         &test_players,
