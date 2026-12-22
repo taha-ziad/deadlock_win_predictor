@@ -4,6 +4,8 @@ mod features;
 mod metrics;
 mod train;
 
+mod review;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -47,6 +49,19 @@ enum Commands {
         #[arg(long)]
         rebuild_cache: bool,
     },
+    /// Fetch a match by ID and generate an HTML player margin & top-5 contribution report
+    Review {
+        /// Deadlock match_id to inspect
+        match_id: u64,
+        #[arg(long, default_value = "results/nw_free_predictor")]
+        model_dir: PathBuf,
+        #[arg(long)]
+        output_html: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+        #[arg(long)]
+        no_open: bool,
+    },
 }
 
 #[tokio::main]
@@ -89,6 +104,14 @@ async fn main() -> Result<()> {
             )
                 .await?;
         }
+        Commands::Review {
+            match_id,
+            model_dir,
+            output_html,
+            top_k,
+            no_open,
+        } => review::run(match_id, &model_dir, output_html.as_deref(), top_k, no_open).await?,
+
     }
     Ok(())
 }
